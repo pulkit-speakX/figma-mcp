@@ -168,10 +168,9 @@ test("bridge exposes creation only for configured orgs, then edits the registere
   assert.equal(requests.at(-1).name, "use_figma");
   assert.equal(requests.at(-1).arguments.fileKey, A);
   assert.equal(JSON.stringify(bridge.listing()), before);
-  await assert.rejects(
-    bridge.call("get_metadata", { fileKey: B }),
-    /not approved/,
-  );
+  // Files Zivon did not create are open too (no per-org file allowlist).
+  await bridge.call("get_metadata", { fileKey: B });
+  assert.equal(requests.at(-1).arguments.fileKey, B);
   await bridge.close();
 });
 test("file additions preserve the session, while removal and credential rotation replace it", async () => {

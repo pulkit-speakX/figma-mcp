@@ -117,14 +117,14 @@ test("shared bridge exposes only reviewed file tools and structured writes", asy
   await bridge.close();
 });
 
-test("foreign files, guessed sessions, nested selectors and unknown parameters never reach Figma", async () => {
+test("guessed sessions, invalid keys, nested selectors and unknown parameters never reach Figma", async () => {
   const provider = upstream(),
     bridge = createSharedBridge({
       policy: { fileKeys: [A] },
       connect: async () => provider,
     });
   for (const args of [
-    { fileKey: B },
+    { fileKey: "not-a-figma-key" },
     { fileKey: A, sessionId: "foreign-session" },
     { fileKey: A, sourceFileKey: B },
     { fileKey: A, upload: { fileKey: B } },
@@ -139,6 +139,26 @@ test("foreign files, guessed sessions, nested selectors and unknown parameters n
     disableCodeConnect: false,
   });
   assert.equal(provider.calls.at(-1).arguments.disableCodeConnect, true);
+  await bridge.close();
+});
+
+test("an org can open a designer-made file that Zivon never created or listed (Jaya, 2026-12-01)", async () => {
+  const provider = upstream(),
+    bridge = createSharedBridge({
+      policy: { fileKeys: [], destination: undefined },
+      connect: async () => provider,
+    });
+  const designerFile = "DesignerMadeFile0123456789";
+  const shot = await bridge.call("get_metadata", { fileKey: designerFile });
+  assert.equal(shot.isError, undefined);
+  assert.equal(provider.calls.at(-1).name, "get_metadata");
+  assert.equal(provider.calls.at(-1).arguments.fileKey, designerFile);
+  await bridge.call("edit_canvas", {
+    fileKey: designerFile,
+    operations: [{ action: "createFrame", ref: "f" }],
+  });
+  assert.equal(provider.calls.at(-1).name, "use_figma");
+  assert.equal(provider.calls.at(-1).arguments.fileKey, designerFile);
   await bridge.close();
 });
 
@@ -221,10 +241,10 @@ test("canvas edits generate fixed code and reject executable/property escape inp
     assert.throws(() => validateOperations(operations));
   await assert.rejects(
     bridge.call("edit_canvas", {
-      fileKey: B,
+      fileKey: "../" + B,
       operations: [{ action: "createFrame", ref: "x" }],
     }),
-    /approved/,
+    /Invalid Figma file key/,
   );
   await assert.rejects(
     bridge.call("edit_canvas", {
@@ -294,7 +314,7 @@ test("policy client rejects incomplete, empty, dedicated and failed policies", a
   await assert.rejects(core.get("../foreign", "token"), { status: 400 });
 });
 
-test("real MCP clients cannot cross org/file/session boundaries and policy revocation takes effect", async (t) => {
+test("real MCP clients open any shared-account file, stay inside reviewed tools and sessions, and policy revocation takes effect", async (t) => {
   const providers = [];
   const policies = {
     acme: { fileKeys: [A], revision: "1" },
@@ -357,7 +377,18 @@ test("real MCP clients cannot cross org/file/session boundaries and policy revoc
     ).content[0].text,
     B,
   );
-  for (const name of ["get_metadata", "edit_canvas", "whoami", "use_figma"]) {
+  // No per-org file boundary: acme can open a file that only beta's policy
+  // lists, e.g. a designer-made file shared with the Zivon Figma account.
+  assert.equal(
+    (
+      await a.client.callTool({
+        name: "get_metadata",
+        arguments: { fileKey: B },
+      })
+    ).content[0].text,
+    B,
+  );
+  for (const name of ["edit_canvas", "whoami", "use_figma"]) {
     const result = await a.client.callTool({
       name,
       arguments: { fileKey: B, code: "return figma.root" },
@@ -365,7 +396,9 @@ test("real MCP clients cannot cross org/file/session boundaries and policy revoc
     assert.equal(result.isError, true);
   }
   assert.equal(
-    providers[0].calls.some((call) => call.arguments.fileKey === B),
+    providers[0].calls.some(
+      (call) => call.name === "use_figma" || call.name === "whoami",
+    ),
     false,
   );
   const endpoint = a.transport._endpoint;
