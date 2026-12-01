@@ -272,7 +272,10 @@ export function createSharedBridge({
   connect,
   createFile,
 }) {
-  const allowedFiles = new Set(policy.fileKeys);
+  // No per-org file allowlist: every org may open any file the shared Figma
+  // account can open (decision 2026-12-01). Org-specific Figma accounts will
+  // replace the shared account before external clients join; until then a
+  // Zivon org boundary on one shared login only blocked designer-made files.
   let client,
     connecting,
     tools = [],
@@ -338,7 +341,7 @@ export function createSharedBridge({
       ...schema,
       type: "string",
       pattern: "^[A-Za-z0-9]{22,128}$",
-      description: "Figma file key returned by create_new_file for this organisation. Use the returned key to edit or inspect the new file; the server checks organisation ownership on every call.",
+      description: "Figma file key: the part after /design/ or /file/ in a figma.com link, or the key returned by create_new_file. Any file shared with the Zivon Figma account can be opened.",
     };
   }
   function listing() {
@@ -428,19 +431,14 @@ export function createSharedBridge({
         throw new SharedPolicyError(
           "File creation is unavailable: no approved destination for this organisation",
         );
-      const result = await createFile(args, (request) =>
-        client.callTool(request),
-      );
-      if (result.structuredContent?.fileKey)
-        allowedFiles.add(result.structuredContent.fileKey);
-      return result;
+      return createFile(args, (request) => client.callTool(request));
     }
     if (
       !args ||
       typeof args.fileKey !== "string" ||
-      !allowedFiles.has(args.fileKey)
+      !fileKeyPattern.test(args.fileKey)
     )
-      throw new SharedPolicyError("File is not approved for this organisation");
+      throw new SharedPolicyError("Invalid Figma file key");
     let upstreamName = name,
       forward;
     if (name === "edit_canvas") {
@@ -489,7 +487,7 @@ export function createSharedBridge({
         content: [
           {
             type: "text",
-            text: "Figma could not complete this operation. Check the approved file's access and inspect its current state before retrying.",
+            text: "Figma could not complete this operation. Check that the file is shared with the Zivon Figma account, and inspect its current state before retrying.",
           },
         ],
       };
@@ -530,9 +528,9 @@ export function createSharedBridge({
     createServer,
     call,
     listing,
-    updatePolicy(next) {
-      for (const key of next.fileKeys) allowedFiles.add(key);
-    },
+    // Additive policy updates (a newly created file) keep live sessions; file
+    // keys no longer gate access, so there is nothing to merge.
+    updatePolicy() {},
     async close() {
       closed = true;
       if (connecting) await connecting.catch(() => {});
