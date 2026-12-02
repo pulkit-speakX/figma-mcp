@@ -7,7 +7,7 @@ import {
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { CoreCredentials, HttpError, validSlug } from "./tenants.mjs";
-import { canvasCode, canvasTool } from "./canvas.mjs";
+import { canvasCode, canvasFailure, canvasTool } from "./canvas.mjs";
 import { validDestination, creationTool, CreationError } from "./creation.mjs";
 
 // Explicitly reviewed tools and arguments. A newly discovered upstream tool or
@@ -481,16 +481,23 @@ export function createSharedBridge({
     } catch {
       throw new Error("Figma request failed");
     }
-    if (result.isError)
+    if (result.isError) {
+      // Only the canvas interpreter's own fixed-vocabulary failures pass
+      // through; raw upstream error text stays hidden.
+      const detail =
+        name === "edit_canvas" ? canvasFailure(result) : undefined;
       return {
         isError: true,
         content: [
           {
             type: "text",
-            text: "Figma could not complete this operation. Check that the file is shared with the Zivon Figma account, and inspect its current state before retrying.",
+            text: detail
+              ? `Canvas edit failed: ${detail}. Inspect the file before retrying.`
+              : "Figma could not complete this operation. Check that the file is shared with the Zivon Figma account, and inspect its current state before retrying.",
           },
         ],
       };
+    }
     return result;
   }
   function createServer() {
