@@ -422,7 +422,7 @@ test("create_new_file: planKey goes to Figma verbatim; requestId creates in the 
   await bridge.close();
 });
 
-test("every page of Figma's tool list is read, and calls outlive the SDK's 60 s default", async () => {
+test("every page of Figma's tool list is read, and calls have no time limit", async () => {
   const provider = upstream();
   const extra = { name: "page_two_tool", inputSchema: { type: "object", properties: {} } };
   provider.listTools = async (params) =>
@@ -439,7 +439,7 @@ test("every page of Figma's tool list is read, and calls outlive the SDK's 60 s 
   await bridge.ready();
   assert.ok(bridge.listing().some((t) => t.name === "page_two_tool"));
   await bridge.call("page_two_tool", {});
-  assert.ok(options[0].timeout >= 600_000);
+  assert.equal(options[0].timeout, 2 ** 31 - 1);
   await bridge.close();
 
   const looping = upstream();

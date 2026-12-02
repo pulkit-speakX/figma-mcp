@@ -143,7 +143,9 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
   let cachedTools = null;
   let callIdCounter = 10;
 
-  async function figmaRequest(jsonRpcMessage, isRetry = false) {
+  // callSignal: a tool call lasts until Figma answers or the client goes away;
+  // everything else (initialize, tools/list) is bounded.
+  async function figmaRequest(jsonRpcMessage, isRetry = false, callSignal) {
     const rpcMethod = jsonRpcMessage.method || "unknown";
     return tracer.startActiveSpan(`figma.api ${rpcMethod}`, async (span) => {
       const start = Date.now();
@@ -165,7 +167,7 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
 
         const response = await fetch(FIGMA_MCP_URL, {
           method: "POST",
-          signal: AbortSignal.timeout(600_000),
+          signal: callSignal || AbortSignal.timeout(120_000),
           headers,
           body: JSON.stringify(jsonRpcMessage),
         });
@@ -200,7 +202,7 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
             await recoveryPromise;
             log("Re-initialized upstream session with fresh token");
             span.setStatus({ code: SpanStatusCode.OK });
-            return figmaRequest(jsonRpcMessage, true);
+            return figmaRequest(jsonRpcMessage, true, callSignal);
           } catch (refreshErr) {
             throw new Error(`Token refresh failed: ${refreshErr.message}`);
           }
@@ -316,7 +318,7 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
   // Forward tool calls upstream
   // ---------------------------------------------------------------------------
 
-  async function callUpstreamTool(name, args) {
+  async function callUpstreamTool(name, args, signal) {
     return tracer.startActiveSpan(`figma.tool ${name}`, async (span) => {
       span.setAttribute("figma.tool.name", name);
       toolCallCounter.add(1, { tool: name });
@@ -330,7 +332,7 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
           id,
           method: "tools/call",
           params: { name, arguments: args },
-        });
+        }, false, signal);
 
         for (const msg of results) {
           if (msg.id === id) {
@@ -381,12 +383,12 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
       return { tools: cachedTools };
     });
 
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
       log(`Calling tool: ${name}`);
       try {
         await ready();
-        const result = await callUpstreamTool(name, args || {});
+        const result = await callUpstreamTool(name, args || {}, extra?.signal);
         return result;
       } catch (err) {
         log(`Tool error: ${err.message}`);

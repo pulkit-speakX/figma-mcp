@@ -97,7 +97,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 1Gi
 ---
 apiVersion: v1
 kind: Service
@@ -133,8 +133,8 @@ spec:
         - name: figma-mcp-multitenant
           port: 80
       timeouts:
-        request: 3600s
-        backendRequest: 3600s
+        request: 0s
+        backendRequest: 0s
 
 ---
 # Retire the unrestricted public entrypoint. Stale /sse calls fail closed;
@@ -162,5 +162,5 @@ spec:
         - name: figma-mcp-multitenant
           port: 80
       timeouts:
-        request: 3600s
-        backendRequest: 3600s
+        request: 0s
+        backendRequest: 0s

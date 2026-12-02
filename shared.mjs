@@ -20,7 +20,12 @@ import { validDestination, creationTool, CreationError } from "./creation.mjs";
 // (who may use this connection) stay.
 const fileKeyPattern = /^[A-Za-z0-9]{22,128}$/;
 // The SDK default is 60 s; Claude Code connected directly has no such limit.
-const CALL_OPTIONS = { timeout: 600_000, resetTimeoutOnProgress: true };
+// The longest timer Node supports (24.8 days) stands in for "none": a call ends
+// when Figma answers or when the client cancels or disconnects (signal).
+const callOptions = (signal) => ({
+  timeout: 2 ** 31 - 1,
+  ...(signal ? { signal } : {}),
+});
 
 async function listAllTools(client) {
   const all = [];
@@ -298,7 +303,7 @@ export function createSharedBridge({
       ],
     };
   }
-  async function call(name, args) {
+  async function call(name, args, signal) {
     await ready();
     args = args || {};
     if (
@@ -312,7 +317,7 @@ export function createSharedBridge({
         );
       return createFile(
         { fileName: args.fileName, requestId: args.requestId },
-        (request) => client.callTool(request, undefined, CALL_OPTIONS),
+        (request) => client.callTool(request, undefined, callOptions(signal)),
       );
     }
     if (name === canvasTool.name && !tools.some((t) => t.name === name)) {
@@ -345,7 +350,7 @@ export function createSharedBridge({
             description: "Apply validated Zivon canvas operations",
             ...(args.sessionId ? { sessionId: args.sessionId } : {}),
           },
-        }, undefined, CALL_OPTIONS);
+        }, undefined, callOptions(signal));
       } catch (error) {
         return upstreamError(error);
       }
@@ -369,7 +374,7 @@ export function createSharedBridge({
       return await client.callTool(
         { name, arguments: args },
         undefined,
-        CALL_OPTIONS,
+        callOptions(signal),
       );
     } catch (error) {
       return upstreamError(error);
@@ -384,9 +389,13 @@ export function createSharedBridge({
       await ready();
       return { tools: listing() };
     });
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       try {
-        return await call(request.params.name, request.params.arguments || {});
+        return await call(
+          request.params.name,
+          request.params.arguments || {},
+          extra?.signal,
+        );
       } catch (error) {
         return {
           isError: true,
