@@ -1,14 +1,16 @@
 # Shared-account Figma MCP proxy
 
-> **No per-org file boundary (since 2026-12-01).** Every Zivon org may open any
-> file the shared Figma account can open, including designer-made files Zivon
-> never created. The per-org file allowlist only blocked those files, and a
-> Zivon org boundary on one shared Figma login protected nothing while SpeakX
-> is the only org using it. Core's file registry is still written when Envoy
-> creates a file, but the proxy no longer checks it. Before external clients
-> join Zivon, they will connect their own Figma accounts (Zivon approved as a
-> Figma MCP client) instead of sharing this one. Sections below that describe
-> per-file approval and file isolation are historical.
+> **Pure pass-through (since 2026-12-02).** This proxy's only job is to put the
+> shared Figma login in front of Figma's own MCP server. Every Figma tool,
+> argument, result and error goes through unchanged, so Envoy sees Figma exactly
+> as Claude Code does when it connects directly. Zivon adds two extras:
+> `edit_canvas` (typed canvas edits compiled to `use_figma`) and an optional
+> `requestId` on `create_new_file`, which creates the file in the org's approved
+> Figma folder. The org token and Core policy check still decide which org may
+> use the connection. There is no per-org file boundary (since 2026-12-01).
+> Tool access is governed by Zivon's access policy (EAP), where every Figma tool
+> is classified. Sections below describing reviewed tools, hidden errors and
+> per-file approval are historical.
 
 Clients invite **harshita@ivypods.com** to their Figma files. Operations accepts the invitation and approves the file URLs for the correct Zivon org in the Figma settings panel. The proxy reuses the existing account authorization. No alias account, per-org OAuth consent, credential export or per-org setup script is needed.
 

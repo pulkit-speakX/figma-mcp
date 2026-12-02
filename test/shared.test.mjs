@@ -78,67 +78,48 @@ function upstream() {
   };
 }
 
-test("shared bridge exposes only reviewed file tools and structured writes", async () => {
+test("bridge lists every Figma tool verbatim plus edit_canvas, and forwards calls unchanged (Claude Code parity)", async () => {
   const provider = upstream(),
     bridge = createSharedBridge({
-      policy: { fileKeys: [A] },
+      policy: { fileKeys: [] },
       connect: async () => provider,
     });
   await bridge.ready();
   const listing = bridge.listing();
   assert.deepEqual(
     listing.map((t) => t.name),
-    ["get_metadata", "get_design_context", "edit_canvas"],
+    [...provider.tools.map((t) => t.name), "edit_canvas"],
   );
-  for (const tool of listing) {
-    assert.equal(tool.inputSchema.properties.fileKey.enum, undefined);
-    assert.equal(tool.inputSchema.properties.fileKey.pattern, "^[A-Za-z0-9]{22,128}$");
-    assert.equal(tool.inputSchema.properties.sessionId, undefined);
+  // Upstream definitions are passed through exactly (schemas, annotations).
+  for (const tool of provider.tools)
+    assert.deepEqual(listing.find((t) => t.name === tool.name), tool);
+  for (const name of ["whoami", "get_libraries", "list_shaders", "weave_run_tool", "use_figma", "new_upstream_tool"]) {
+    const args = { fileKey: A, code: "return figma.root", sessionId: "s-1" };
+    await bridge.call(name, args);
+    assert.equal(provider.calls.at(-1).name, name);
+    assert.deepEqual(provider.calls.at(-1).arguments, args);
   }
-  for (const name of [
-    "whoami",
-    "get_libraries",
-    "list_shaders",
-    "get_shader",
-    "weave_run_tool",
-    "create_new_file",
-    "new_upstream_tool",
-    "use_figma",
-  ]) {
-    await assert.rejects(
-      bridge.call(name, { fileKey: A, code: "return figma.root" }),
-      /unavailable/,
-    );
-  }
-  assert.equal(provider.calls.length, 0);
-  await bridge.call("get_metadata", { fileKey: A });
-  assert.equal(provider.calls.at(-1).arguments.fileKey, A);
-  assert.match(provider.calls.at(-1).arguments.sessionId, /^12345678/);
+  // No session is created behind the model's back.
+  assert.equal(provider.calls.some((c) => c.name === "create_session"), false);
   await bridge.close();
 });
 
-test("guessed sessions, invalid keys, nested selectors and unknown parameters never reach Figma", async () => {
+test("unknown arguments reach Figma unchanged, and Figma's own errors come back verbatim", async () => {
   const provider = upstream(),
     bridge = createSharedBridge({
-      policy: { fileKeys: [A] },
+      policy: { fileKeys: [] },
       connect: async () => provider,
     });
-  for (const args of [
-    { fileKey: "not-a-figma-key" },
-    { fileKey: A, sessionId: "foreign-session" },
-    { fileKey: A, sourceFileKey: B },
-    { fileKey: A, upload: { fileKey: B } },
-    { fileKey: { value: A } },
-    { fileKey: A, nodeId: "https://figma.com/file/" + B },
-  ])
-    await assert.rejects(bridge.call("get_metadata", args));
-  assert.equal(provider.calls.length, 0);
-  await bridge.call("get_design_context", {
-    fileKey: A,
-    nodeId: "1:2",
-    disableCodeConnect: false,
-  });
-  assert.equal(provider.calls.at(-1).arguments.disableCodeConnect, true);
+  const args = { fileKey: A, nodeId: "1:2", disableCodeConnect: false, extra: { nested: true } };
+  await bridge.call("get_design_context", args);
+  assert.deepEqual(provider.calls.at(-1).arguments, args);
+  provider.callTool = async () => ({ isError: true, content: [{ type: "text", text: "File not found: check your access" }] });
+  const result = await bridge.call("get_metadata", { fileKey: B });
+  assert.deepEqual(result, { isError: true, content: [{ type: "text", text: "File not found: check your access" }] });
+  provider.callTool = async () => { throw new Error("MCP error -32602: Invalid arguments for tool get_metadata"); };
+  const thrown = await bridge.call("get_metadata", { fileKey: "bad" });
+  assert.equal(thrown.isError, true);
+  assert.match(thrown.content[0].text, /Invalid arguments for tool get_metadata/);
   await bridge.close();
 });
 
@@ -162,24 +143,16 @@ test("an org can open a designer-made file that Zivon never created or listed (J
   await bridge.close();
 });
 
-test("new required upstream arguments quarantine a previously approved tool", async () => {
+test("a tool whose upstream schema gains a required argument stays listed as Figma defines it", async () => {
   const provider = upstream();
   provider.tools[0].inputSchema.required.push("sourceFileKey");
   provider.tools[0].inputSchema.properties.sourceFileKey = { type: "string" };
   const bridge = createSharedBridge({
-    policy: { fileKeys: [A] },
+    policy: { fileKeys: [] },
     connect: async () => provider,
   });
   await bridge.ready();
-  assert.equal(
-    bridge.listing().some((t) => t.name === "get_metadata"),
-    false,
-  );
-  await assert.rejects(
-    bridge.call("get_metadata", { fileKey: A }),
-    /unavailable/,
-  );
-  assert.equal(provider.calls.length, 0);
+  assert.deepEqual(bridge.listing().find((t) => t.name === "get_metadata"), provider.tools[0]);
   await bridge.close();
 });
 
@@ -285,11 +258,11 @@ test("text and names containing JavaScript remain data in the generated program"
   assert.equal(context.stolen, undefined);
 });
 
-test("policy client rejects incomplete, empty, dedicated and failed policies", async () => {
+test("policy client needs only a shared connection; file lists are optional", async () => {
   for (const data of [
-    { mode: "shared", fileKeys: [], revision: "1" },
     { mode: "dedicated", fileKeys: [A], revision: "1" },
-    { mode: "shared", fileKeys: ["../foreign"], revision: "1" },
+    { mode: "shared", fileKeys: [] },
+    { mode: "shared", revision: "1", destination: { planKey: "nope" } },
     {},
   ]) {
     const core = new CorePolicies({
@@ -309,12 +282,17 @@ test("policy client rejects incomplete, empty, dedicated and failed policies", a
     },
   });
   assert.deepEqual((await core.get("acme", "org-token")).fileKeys, [A]);
+  for (const data of [{ mode: "shared", fileKeys: [], revision: "1" }, { mode: "shared", revision: "1" }, { mode: "shared", fileKeys: ["../foreign", A], revision: "1" }]) {
+    const open = new CorePolicies({ baseUrl: "http://core", serviceSecret: "service", fetchImpl: async () => Response.json(data) });
+    const policy = await open.get("acme", "org-token");
+    assert.deepEqual(policy.fileKeys, data.fileKeys?.includes(A) ? [A] : []);
+  }
   assert.equal(request.url, "http://core/internal/orgs/acme/figma-policy");
   assert.equal(request.init.headers["X-Figma-Relay-Token"], "org-token");
   await assert.rejects(core.get("../foreign", "token"), { status: 400 });
 });
 
-test("real MCP clients open any shared-account file, stay inside reviewed tools and sessions, and policy revocation takes effect", async (t) => {
+test("real MCP clients open any shared-account file and every Figma tool, while the org token and policy revocation still apply", async (t) => {
   const providers = [];
   const policies = {
     acme: { fileKeys: [A], revision: "1" },
@@ -388,19 +366,21 @@ test("real MCP clients open any shared-account file, stay inside reviewed tools 
     ).content[0].text,
     B,
   );
-  for (const name of ["edit_canvas", "whoami", "use_figma"]) {
+  // Every Figma tool is reachable, as in Claude Code.
+  for (const name of ["whoami", "use_figma"]) {
     const result = await a.client.callTool({
       name,
-      arguments: { fileKey: B, code: "return figma.root" },
+      arguments: { fileKey: B, code: "return figma.root", description: "t" },
     });
-    assert.equal(result.isError, true);
+    assert.notEqual(result.isError, true);
   }
-  assert.equal(
-    providers[0].calls.some(
-      (call) => call.name === "use_figma" || call.name === "whoami",
-    ),
-    false,
-  );
+  assert.ok(providers[0].calls.some((call) => call.name === "use_figma"));
+  assert.ok(providers[0].calls.some((call) => call.name === "whoami"));
+  // A wrong org token is still refused before Figma is reached.
+  await assert.rejects(async () => {
+    const intruder = new Client({ name: "intruder", version: "1" });
+    await intruder.connect(new SSEClientTransport(new URL(base + "/orgs/acme/sse"), { requestInit: { headers: { Authorization: "Bearer beta-token" } } }));
+  });
   const endpoint = a.transport._endpoint;
   const post = () =>
     fetch(base + endpoint.pathname + endpoint.search, {
@@ -418,4 +398,26 @@ test("real MCP clients open any shared-account file, stay inside reviewed tools 
   assert.equal((await post()).status, 409);
   delete policies.acme;
   assert.equal((await post()).status, 403);
+});
+
+test("create_new_file: planKey goes to Figma verbatim; requestId creates in the org's Figma folder", async () => {
+  const provider = upstream();
+  const created = [];
+  const bridge = createSharedBridge({
+    policy: { fileKeys: [], destination: { planKey: "team::1", projectId: "2" } },
+    connect: async () => provider,
+    createFile: async (args) => {
+      created.push(args);
+      return { structuredContent: { fileKey: A }, content: [] };
+    },
+  });
+  await bridge.ready();
+  const listed = bridge.listing().find((t) => t.name === "create_new_file");
+  assert.ok(listed.inputSchema.properties.requestId, "Zivon folder path is advertised");
+  const direct = { fileName: "Mine", planKey: "team::99", editorType: "design" };
+  await bridge.call("create_new_file", direct);
+  assert.deepEqual(provider.calls.at(-1), { name: "create_new_file", arguments: direct });
+  await bridge.call("create_new_file", { fileName: "Org", requestId: "request_123" });
+  assert.deepEqual(created, [{ fileName: "Org", requestId: "request_123" }]);
+  await bridge.close();
 });
