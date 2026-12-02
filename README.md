@@ -30,7 +30,12 @@ A shared identity has a larger blast radius than separate Figma accounts: compro
 
 Read tools: `get_metadata`, `get_screenshot`, `get_design_context` (Code Connect forcibly disabled), `get_variable_defs`, `get_motion_context`, `get_figjam`, `download_assets`. `upload_assets` targets approved files only, with batch commit disabled.
 
-`edit_canvas` creates/edits frames, rectangles, ellipses, text and auto layout, reparents nodes and removes nodes inside an approved file. Its input is a bounded array of typed operations; the proxy generates the only JavaScript sent upstream. Arbitrary JavaScript, dynamic property names, image hashes, component imports and network/account APIs are not accepted. Text creation uses Inter Regular. Operations can partially apply before a later Figma failure; inspect the file before retrying a write.
+`edit_canvas` creates/edits frames, rectangles, ellipses, text and auto layout, reparents nodes and removes nodes inside an approved file. Its input is a bounded array of typed operations; the proxy generates the only JavaScript sent upstream. Arbitrary JavaScript, dynamic property names, image hashes, component imports and network/account APIs are not accepted. Operations can partially apply before a later Figma failure; inspect the file before retrying a write.
+
+- Create actions require a unique `ref`; later operations in the same call use it as `parent`/`target`. Later calls use the node IDs returned.
+- `properties` is fully typed in the tool schema. `fills`/`strokes` are arrays of SOLID paints whose `color` is `"#RRGGBB"`, `"#RGB"` or `{r,g,b}` with 0–1 channels; hex is normalised to `{r,g,b}` during validation, so the interpreter only sees the normalised form.
+- Text nodes take `fontName: {"family":"Inter","style":"Bold"}` (default Inter Regular). The interpreter loads the final font before setting `characters` or `fontSize`; a font Figma cannot load fails naming the family and style.
+- Validation errors name the failing path, what is accepted, and the supported key for common guesses (`fill`/`backgroundColor` → `fills`, `fontFamily`/`fontWeight` → `fontName`). Interpreter failures (`[[canvas-error: …]]`, fixed vocabulary) are passed back to the caller with the operation index; other upstream error text stays hidden.
 
 Account-wide identity/library/Weave/shader/plugin tools, raw `use_figma`, direct session handles, generic resource reads, capture/video job tools, HTML capture and unscoped file creation are unavailable. Unknown upstream tools and arguments are blocked. Tools requiring new, unreviewed arguments are hidden until reviewed. These restrictions are intentional: forwarding the original full tool inventory with a shared identity would not provide org isolation.
 
