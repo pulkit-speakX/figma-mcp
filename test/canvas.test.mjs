@@ -381,7 +381,7 @@ test("a missing font fails with a clear message naming family and style", async 
   );
 });
 
-test("bridge passes interpreter failures through but keeps raw Figma errors hidden", async () => {
+test("bridge passes interpreter failures through, and other Figma errors verbatim", async () => {
   let reply;
   const tools = [
     {
@@ -421,12 +421,11 @@ test("bridge passes interpreter failures through but keeps raw Figma errors hidd
   assert.match(result.content[0].text, /^Canvas edit failed: operation #0 \(createText t\) failed: font family "Brand Sans" style "Heavy"/);
   reply = { isError: true, content: [{ type: "text", text: "secret upstream detail <script>" }] };
   result = await bridge.call("edit_canvas", { fileKey: A, operations: ops });
-  assert.doesNotMatch(result.content[0].text, /secret|script/);
-  assert.match(result.content[0].text, /Figma could not complete this operation/);
-  // Marker text with characters outside the fixed vocabulary is not passed.
+  assert.deepEqual(result, reply);
+  // A marker outside the fixed vocabulary is not reworded; Figma's text comes back as-is.
   reply = { isError: true, content: [{ type: "text", text: "[[canvas-error: <img src=x>]]" }] };
   result = await bridge.call("edit_canvas", { fileKey: A, operations: ops });
-  assert.match(result.content[0].text, /Figma could not complete this operation/);
+  assert.deepEqual(result, reply);
   await bridge.close();
 });
 

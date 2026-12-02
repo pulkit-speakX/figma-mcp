@@ -160,3 +160,23 @@ test("OAuth export refuses ambiguity and overwrite and keeps credentials private
   assert.equal(JSON.parse(await readFile(destination,"utf8")).refreshToken,"refresh:acme");
   await assert.rejects(exportOAuth({ slug:"acme",source,destination,entryKey:"figma-remote-mcp|one" }),{ code:"EEXIST" });
 });
+
+test("account relay lists every page and returns Figma's own HTTP error text", async (t) => {
+  const figma = mockFigma();
+  const fetchImpl = async (url, init) => {
+    const message = url.includes("oauth/token") ? {} : JSON.parse(init.body);
+    if (message.method === "tools/list")
+      return Response.json({ jsonrpc: "2.0", id: message.id, result: message.params.cursor === "p2"
+        ? { tools: [{ name: "second", inputSchema: { type: "object" } }] }
+        : { tools: [{ name: "first", inputSchema: { type: "object" } }], nextCursor: "p2" } });
+    if (message.method === "tools/call") return new Response("Rate limit: try later", { status: 429 });
+    return figma.fetchImpl(url, init);
+  };
+  const bridge = createBridge({ credentials: creds("acme"), fetchImpl });
+  const base = await serve(t, { legacyBridge: bridge, legacyToken: "legacy" });
+  const { client } = await connect(t, base, "/sse", "legacy");
+  assert.deepEqual((await client.listTools()).tools.map((x) => x.name), ["first", "second"]);
+  const result = await client.callTool({ name: "first" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /429: Rate limit: try later/);
+});

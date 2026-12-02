@@ -4,11 +4,23 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import express from "express";
 import cors from "cors";
+import { Agent, setGlobalDispatcher } from "undici";
 import { timingSafeEqual, createHash } from "node:crypto";
 import { createBridge } from "./upstream.mjs";
 import { CoreCredentials, HttpError, TenantRegistry } from "./tenants.mjs";
 import { CorePolicies, SharedRegistry, createSharedBridge } from "./shared.mjs";
 import { fileCreator } from "./creation.mjs";
+
+// Node's fetch gives up after 5 minutes without response headers or body data.
+// Claude Code connected to Figma directly has no such limit, so neither do we;
+// a call ends when Figma answers or the client goes away.
+export function removeFetchTimeouts() {
+  setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0 }));
+}
+// Keeps quiet streams open through every proxy between here and the Machine.
+const KEEPALIVE_MS = 25_000;
+// A message has to be held in memory to be parsed, so it needs some bound.
+const MAX_MESSAGE = "64mb";
 
 const digest = (value) => createHash("sha256").update(value).digest();
 const equal = (a, b) => !!a && !!b && timingSafeEqual(digest(a), digest(b));
@@ -23,6 +35,7 @@ export function createHttpApp({
   legacyBridge,
   legacyToken,
   onError = (error) => console.error(error.message),
+  keepAliveMs = KEEPALIVE_MS,
 }) {
   const app = express();
   app.use(cors());
@@ -80,9 +93,11 @@ export function createHttpApp({
       sessions.set(transport.sessionId, entry);
       registry?.retain(req.tenant);
       let closed = false;
+      let keepAlive;
       const cleanup = () => {
         if (closed) return;
         closed = true;
+        clearInterval(keepAlive);
         sessions.delete(transport.sessionId);
         registry?.release(req.tenant);
         void server.close().catch(() => {});
@@ -90,6 +105,12 @@ export function createHttpApp({
       res.on("close", cleanup);
       try {
         await server.connect(transport);
+        if (!closed) {
+          keepAlive = setInterval(() => {
+            if (!res.writableEnded) res.write(": keepalive\n\n");
+          }, keepAliveMs);
+          keepAlive.unref();
+        }
       } catch (error) {
         cleanup();
         throw error;
@@ -99,13 +120,14 @@ export function createHttpApp({
   app.post(
     `${prefix}/messages`,
     auth,
+    express.json({ limit: MAX_MESSAGE }),
     handle(async (req, res) => {
       const entry = sessions.get(req.query.sessionId);
       if (!entry || entry.orgSlug !== req.orgSlug)
         throw new HttpError(404, "Session not found");
       if (entry.tenant !== req.tenant)
         throw new HttpError(409, "Figma credentials changed; reconnect");
-      await entry.transport.handlePostMessage(req, res);
+      await entry.transport.handlePostMessage(req, res, req.body);
     }),
   );
   return {
@@ -120,6 +142,7 @@ export function createHttpApp({
 }
 
 async function main() {
+  removeFetchTimeouts();
   const coreURL = process.env.CORE_INTERNAL_URL;
   const port = process.env.PORT;
   if (coreURL && !port) throw new Error("Multi-tenant mode requires PORT");
