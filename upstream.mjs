@@ -165,7 +165,7 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
 
         const response = await fetch(FIGMA_MCP_URL, {
           method: "POST",
-          signal: AbortSignal.timeout(120_000),
+          signal: AbortSignal.timeout(600_000),
           headers,
           body: JSON.stringify(jsonRpcMessage),
         });
@@ -213,7 +213,8 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
 
         if (!response.ok) {
           figmaApiErrorCounter.add(1, { "rpc.method": rpcMethod, "http.status_code": statusCode, reason: "http_error" });
-          throw new Error(`Figma MCP HTTP ${response.status}`);
+          const detail = (await response.text().catch(() => "")).trim().slice(0, 2000);
+          throw new Error(`Figma MCP HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
         }
 
         const ct = response.headers.get("content-type") || "";
@@ -286,19 +287,25 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
       method: "notifications/initialized",
     }, true);
 
-    const toolsResults = await figmaRequest({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/list",
-      params: {},
-    }, true);
-
-    for (const msg of toolsResults) {
-      if (msg.result && msg.result.tools) {
-        cachedTools = msg.result.tools;
-        break;
-      }
-    }
+    const listed = [];
+    const seenCursors = new Set();
+    let cursor;
+    do {
+      const id = ++callIdCounter;
+      const results = await figmaRequest({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/list",
+        params: cursor ? { cursor } : {},
+      }, true);
+      const page = results.find((msg) => msg.result && msg.result.tools);
+      if (!page) throw new Error("Figma MCP returned no tool list page");
+      listed.push(...page.result.tools);
+      cursor = page.result.nextCursor;
+      if (cursor && seenCursors.has(cursor)) throw new Error("Figma MCP repeated a tool list page");
+      seenCursors.add(cursor);
+    } while (cursor);
+    cachedTools = listed;
 
     if (!cachedTools || cachedTools.length === 0) {
       throw new Error("No tools returned from Figma MCP");

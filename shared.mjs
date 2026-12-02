@@ -19,6 +19,23 @@ import { validDestination, creationTool, CreationError } from "./creation.mjs";
 // organisation's approved Figma folder. The org token and Core policy check
 // (who may use this connection) stay.
 const fileKeyPattern = /^[A-Za-z0-9]{22,128}$/;
+// The SDK default is 60 s; Claude Code connected directly has no such limit.
+const CALL_OPTIONS = { timeout: 600_000, resetTimeoutOnProgress: true };
+
+async function listAllTools(client) {
+  const all = [];
+  const seen = new Set();
+  let cursor;
+  do {
+    const page = await client.listTools(cursor ? { cursor } : undefined);
+    all.push(...page.tools);
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor))
+      throw new Error("Figma tool list repeated a page");
+    seen.add(cursor);
+  } while (cursor);
+  return all;
+}
 
 export class CorePolicies extends CoreCredentials {
   async get(slug, token) {
@@ -214,8 +231,7 @@ export function createSharedBridge({
                   fetch(url, { ...init, redirect: "error" }),
               }),
             );
-          const listing = await candidate.listTools();
-          tools = listing.tools;
+          tools = await listAllTools(candidate);
           if (closed) {
             await candidate.close();
             throw new Error("Figma connection closed");
@@ -296,7 +312,7 @@ export function createSharedBridge({
         );
       return createFile(
         { fileName: args.fileName, requestId: args.requestId },
-        (request) => client.callTool(request),
+        (request) => client.callTool(request, undefined, CALL_OPTIONS),
       );
     }
     if (name === canvasTool.name && !tools.some((t) => t.name === name)) {
@@ -329,7 +345,7 @@ export function createSharedBridge({
             description: "Apply validated Zivon canvas operations",
             ...(args.sessionId ? { sessionId: args.sessionId } : {}),
           },
-        });
+        }, undefined, CALL_OPTIONS);
       } catch (error) {
         return upstreamError(error);
       }
@@ -350,7 +366,11 @@ export function createSharedBridge({
     }
     // Everything else: Figma's tool, arguments, result and errors unchanged.
     try {
-      return await client.callTool({ name, arguments: args });
+      return await client.callTool(
+        { name, arguments: args },
+        undefined,
+        CALL_OPTIONS,
+      );
     } catch (error) {
       return upstreamError(error);
     }

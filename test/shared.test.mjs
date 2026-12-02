@@ -421,3 +421,29 @@ test("create_new_file: planKey goes to Figma verbatim; requestId creates in the 
   assert.deepEqual(created, [{ fileName: "Org", requestId: "request_123" }]);
   await bridge.close();
 });
+
+test("every page of Figma's tool list is read, and calls outlive the SDK's 60 s default", async () => {
+  const provider = upstream();
+  const extra = { name: "page_two_tool", inputSchema: { type: "object", properties: {} } };
+  provider.listTools = async (params) =>
+    params?.cursor === "p2"
+      ? { tools: [extra] }
+      : { tools: provider.tools, nextCursor: "p2" };
+  const options = [];
+  const call = provider.callTool;
+  provider.callTool = async (request, schema, opts) => {
+    options.push(opts);
+    return call(request);
+  };
+  const bridge = createSharedBridge({ policy: { fileKeys: [] }, connect: async () => provider });
+  await bridge.ready();
+  assert.ok(bridge.listing().some((t) => t.name === "page_two_tool"));
+  await bridge.call("page_two_tool", {});
+  assert.ok(options[0].timeout >= 600_000);
+  await bridge.close();
+
+  const looping = upstream();
+  looping.listTools = async () => ({ tools: looping.tools, nextCursor: "same" });
+  const stuck = createSharedBridge({ policy: { fileKeys: [] }, connect: async () => looping });
+  await assert.rejects(stuck.ready(), /repeated a page/);
+});
