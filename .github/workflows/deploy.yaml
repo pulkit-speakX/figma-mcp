@@ -1,0 +1,36 @@
+# The only CI file a zivon-engg service repo needs: copy it, unchanged, to
+# .github/workflows/deploy.yaml. Everything it runs — branch -> env mapping, what to build,
+# scripts, accounts — lives in zivon-engg/zivon-gitops (.github/workflows/zivon-deploy.yml,
+# ci/envs.yaml, ci/services.yaml), so CI changes never need a commit here.
+name: Deploy
+
+on:
+  push:
+    # Every branch that is or may become a deploy branch; ci/envs.yaml decides which deploy
+    # and where (an unmapped branch runs a plan that deploys nothing).
+    branches: ["@develop", "master"]
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: What to deploy
+        type: choice
+        options: [all, backend, frontend, host]
+        default: all
+      only:
+        description: "Space-separated image or module names (e.g. 'core-pages superadmin'); empty = all in the lane"
+        required: false
+        default: ""
+
+# The ceiling for everything zivon-deploy.yml does: OIDC into AWS (and cosign), read this repo.
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    uses: zivon-engg/zivon-gitops/.github/workflows/zivon-deploy.yml@master
+    with:
+      lane: ${{ inputs.lane || 'all' }}
+      only: ${{ inputs.only }}
+    secrets: inherit
