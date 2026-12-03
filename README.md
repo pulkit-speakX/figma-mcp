@@ -63,23 +63,29 @@ The policy proxy requires:
 | `PORT` | HTTP listener, usually 3100 |
 | `CORE_INTERNAL_URL` | Private Core origin |
 | `FIGMA_RELAY_SERVICE_SECRET` | Same dedicated secret as Core's policy endpoints |
-| `FIGMA_SHARED_RELAY_URL` | Fixed internal URL of the existing account relay, e.g. `http://figma-mcp.figma-mcp.svc.cluster.local/sse` |
+| `FIGMA_SHARED_RELAY_URL` | Fixed internal URL of the account relay: `http://v2-zivon-figma-relay-service.zivon.svc.cluster.local/sse` |
 | `FIGMA_SHARED_RELAY_TOKEN` | Server-only credential for that upstream relay |
 
 Never configure the shared URL without Core or omit the shared relay token: startup fails rather than falling back to an unrestricted identity. `/health` reports `mode:"shared-account"`. Clients use `/orgs/<slug>/sse`; the public proxy has no unscoped `/sse` endpoint. `/orgs/<slug>/messages` is owned by the authenticated org/session.
 
 Run one policy-proxy replica with **Recreate**; SSE connections live in memory. The existing upstream account relay also remains a single process. Multiple replicas require deliberate session routing and cleanup; this change does not add that.
 
-## Production cutover (once for the platform)
+## Deployment
 
-1. Merge/deploy the companion Core changes before switching the proxy. Preserve `FIGMA_RELAY_SERVICE_SECRET` in the existing AWS/External Secrets setup.
-2. In operations UI, approve the verified files for **every existing org**, including those currently pointing at the unrestricted relay. Core creates their new org tokens, updates their URLs and drops legacy bypass fields. Do not infer file ownership from an agent-provided URL or a workspace display name.
-3. Rotate the upstream `MCP_AUTH_TOKEN` in the existing private secret through your normal secret-management workflow. Any previously exposed global relay token must become invalid. Rotate credentials for any other legacy direct Figma service before treating it as private.
-4. Restart the old account relay with one replica/Recreate so it reads the new token. Restart/deploy this policy proxy with the same new token reference. Existing connections will need to reconnect through their org-specific broker URL.
-5. Apply `k8s/shared-account/resources.yaml` after setting its reviewed image tag. It configures the shared proxy, existing service-secret reference and HTTPS route, and repoints the old SpeakX public hostname to the guarded proxy. Unrestricted `/sse` calls then fail closed. The raw upstream account relay must remain server-only; do not publish its credential or allow tenants to bypass the policy proxy.
-6. Verify health, missing/invalid token rejection, allowed file access, and denied cross-org file/tool/session attempts before inviting additional clients to the shared account.
+Deployed by the shared Zivon pipeline (`.github/workflows/deploy.yaml` → zivon-gitops `zivon-deploy.yml`): `@develop` → dev, `master` → prod. Each run builds one image, `v2-zivon-figma-mcp:<env>_<n>`, and Argo CD rolls it out as two StatefulSets (one pod each) in the `zivon` namespace:
 
-Production uses `aws-zivon-prod`, the `figma-mcp` namespace and `v2-zivon-core-service.zivon.svc.cluster.local`. The operations acceptance of email invitations is still manual; no Harshita mailbox integration was provisioned by this change. Customers should invite the base address, not `harshita+<org>@ivypods.com`.
+| Service | Mode | Exposure | Env (Secrets Manager) |
+| --- | --- | --- | --- |
+| `v2-zivon-figma-mcp` | policy proxy (`CORE_INTERNAL_URL` set) | `figma-mcp.zivon.ai`, `figma-mcp-dev.zivon.ai` | `zivon/<env>/v2-zivon-figma-mcp` |
+| `v2-zivon-figma-relay` | shared-account relay | in-cluster only | `zivon/<env>/v2-zivon-figma-relay` |
+
+Values live in zivon-gitops `zivon/{dev,prod-aws}/zivon-helm-chart/services/<service>/values.yaml`; the public route uses `timeout: 0s` because SSE sessions are long-lived. Env changes reach the pods on the next deploy (the ExternalSecret is re-read per `deploymentHash`).
+
+- The relay holds the shared Figma account's OAuth refresh token, which Figma can rotate and the relay keeps only in memory. **Never run two relays at once**: scale one to 0 before another starts.
+- The relay's `MCP_AUTH_TOKEN` is server-only: never give it to a client or publish a route to the relay. Orgs reach Figma only through the proxy at `/orgs/<slug>/sse` with their own token, which Core generates when operations approve the org's Figma destination.
+- If the relay logs `Token refresh failed`, re-authorise the shared account with `scripts/setup-figma-oauth.sh`, update `FIGMA_OAUTH_REFRESH_TOKEN` in `zivon/<env>/v2-zivon-figma-relay` and redeploy.
+
+The raw `k8s/` manifests and the `figma-mcp` namespace they deployed to were retired on 2026-12-03.
 
 ## Compatibility and validation
 
