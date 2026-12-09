@@ -52,7 +52,35 @@ const log = (msg) => {
   }
 };
 
-export function createBridge({ credentials, accessToken, persistRefresh = async () => {}, fetchImpl = globalThis.fetch }) {
+// Figma's edge answers 502/503/504 when its MCP backend fails or is busy.
+const TRANSIENT_STATUS = new Set([502, 503, 504]);
+const STATUS_TEXT = { 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout" };
+// Used only when Figma's tool list carries no readOnlyHint for the tool.
+const READ_ONLY_TOOL = /^(get_|search_|whoami$)/;
+
+// The model reads this text, so it says what to do next instead of
+// passing on the HTML error page.
+function gatewayError(name, status, write) {
+  const what = `Figma's server returned HTTP ${status} (${STATUS_TEXT[status]}) for ${name}`;
+  const error = new Error(write
+    ? `${what}, so it is not known whether the change was applied. Do not resend it straight away: `
+      + "first check the file (get_metadata or get_screenshot on the node you were changing) to see whether the change landed. "
+      + "If it did not, send it once more; if the same call fails again, split it into smaller calls "
+      + "(for example, load fonts and create nodes in separate calls)."
+    : `${what} twice in a row; Figma is having trouble right now. Wait a minute, then try again.`);
+  error.status = status;
+  return error;
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+  });
+}
+
+export function createBridge({ credentials, accessToken, persistRefresh = async () => {}, fetchImpl = globalThis.fetch, retryDelayMs = 1000 }) {
   const fetch = fetchImpl;
   let figmaAccessToken = accessToken;
   let expiresAt = accessToken ? Date.now() + 50 * 60_000 : 0;
@@ -216,7 +244,9 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
         if (!response.ok) {
           figmaApiErrorCounter.add(1, { "rpc.method": rpcMethod, "http.status_code": statusCode, reason: "http_error" });
           const detail = (await response.text().catch(() => "")).trim().slice(0, 2000);
-          throw new Error(`Figma MCP HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+          const error = new Error(`Figma MCP HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+          error.status = response.status;
+          throw error;
         }
 
         const ct = response.headers.get("content-type") || "";
@@ -318,21 +348,49 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
   // Forward tool calls upstream
   // ---------------------------------------------------------------------------
 
+  // A read changes nothing in Figma, so it is safe to send twice.
+  function isReadOnly(name) {
+    const tool = cachedTools?.find((t) => t.name === name);
+    if (tool?.annotations?.readOnlyHint === true) return true;
+    if (tool?.annotations?.readOnlyHint === false) return false;
+    return READ_ONLY_TOOL.test(name);
+  }
+
+  async function sendToolCall(name, args, signal, span) {
+    const send = async () => {
+      const id = ++callIdCounter;
+      span.setAttribute("rpc.request_id", id);
+      return { id, results: await figmaRequest({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }, false, signal) };
+    };
+    try {
+      return await send();
+    } catch (err) {
+      if (!TRANSIENT_STATUS.has(err.status)) throw err;
+      if (!isReadOnly(name)) throw gatewayError(name, err.status, true);
+      log(`Figma HTTP ${err.status} on read-only ${name}; retrying once`);
+      span.addEvent("figma_5xx_retry", { "http.response.status_code": err.status });
+      await sleep(retryDelayMs, signal);
+      try {
+        return await send();
+      } catch (retryErr) {
+        if (TRANSIENT_STATUS.has(retryErr.status)) throw gatewayError(name, retryErr.status, false);
+        throw retryErr;
+      }
+    }
+  }
+
   async function callUpstreamTool(name, args, signal) {
     return tracer.startActiveSpan(`figma.tool ${name}`, async (span) => {
       span.setAttribute("figma.tool.name", name);
       toolCallCounter.add(1, { tool: name });
 
       try {
-        const id = ++callIdCounter;
-        span.setAttribute("rpc.request_id", id);
-
-        const results = await figmaRequest({
-          jsonrpc: "2.0",
-          id,
-          method: "tools/call",
-          params: { name, arguments: args },
-        }, false, signal);
+        const { id, results } = await sendToolCall(name, args, signal, span);
 
         for (const msg of results) {
           if (msg.id === id) {
@@ -391,9 +449,15 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
         const result = await callUpstreamTool(name, args || {}, extra?.signal);
         return result;
       } catch (err) {
-        log(`Tool error: ${err.message}`);
+        let message = err?.message;
+        if (!message) {
+          try { message = err && typeof err === "object" ? JSON.stringify(err) : String(err); }
+          catch { message = String(err); }
+        }
+        if (!message || message === "{}") message = `${err?.name || "unknown"} error with no message`;
+        log(`Tool error (${name}): ${message}`);
         return {
-          content: [{ type: "text", text: `Error: ${err.message}` }],
+          content: [{ type: "text", text: `Error: ${message}` }],
           isError: true,
         };
       }
