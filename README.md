@@ -1,58 +1,29 @@
 # Shared-account Figma MCP proxy
 
-> **Pure pass-through (since 2026-12-02).** This proxy's only job is to put the
-> shared Figma login in front of Figma's own MCP server. Every Figma tool,
-> argument, result and error goes through unchanged, so Envoy sees Figma exactly
-> as Claude Code does when it connects directly. Zivon adds two extras:
-> `edit_canvas` (typed canvas edits compiled to `use_figma`) and an optional
-> `requestId` on `create_new_file`, which creates the file in the org's approved
-> Figma folder. The org token and Core policy check still decide which org may
-> use the connection. There is no per-org file boundary (since 2026-12-01).
-> Tool access is governed by Zivon's access policy (EAP), where every Figma tool
-> is classified. Sections below describing reviewed tools, hidden errors and
-> per-file approval are historical.
+One shared Zivon Figma account serves every organisation, with no partitions (2026-12-09): no per-org files, folders, destinations, creation approvals or claims. This proxy puts that account's Figma login in front of Figma's own MCP server. Every Figma tool, argument, result and error goes through unchanged, so Envoy sees Figma exactly as Claude Code does when it connects directly. Zivon adds one extra, `edit_canvas`. Tool access is governed by Zivon's access policy (EAP), where every Figma tool is classified.
 
-Clients invite **harshita@ivypods.com** to their Figma files. Operations accepts the invitation and approves the file URLs for the correct Zivon org in the Figma settings panel. The proxy reuses the existing account authorization. No alias account, per-org OAuth consent, credential export or per-org setup script is needed.
+## What still applies
 
-An invitation alone is not an org ownership proof. Platform operations must verify the client/file association before approving it. Customers cannot assign arbitrary file keys to themselves. This version approves **individual files**, not entire workspaces or projects.
+- Core gives every org its own relay token. Every SSE connection and message POST checks it against Core (`GET /internal/orgs/{slug}/figma-policy`, which also needs `FIGMA_RELAY_SERVICE_SECRET`). The policy is the same for every org: `{"mode":"shared","fileKeys":[],"revision":"..."}`. A revoked or rotated token takes effect on the next request.
+- The shared Figma OAuth credentials and the raw upstream relay token never reach an org or its agent. The upstream relay is the only process that refreshes the account's authorization.
+- The gateway/orchestrator Figma broker authenticates the person, applies EAP tool permissions and audits calls.
 
-## Enforcement
+Any org can open any file the shared account can reach. Compromising the account, or the server holding its credentials, reaches every such file.
 
-- Core stores an exclusive file-to-org registry. A Mongo transaction reserves every file at its unique `_id` and saves the policy; a conflicting claim rolls back the entire update. A file cannot belong to two orgs.
-- Core generates a separate encrypted relay token per org. This is a Zivon access credential, not a Figma OAuth grant.
-- Every SSE connection and message POST authenticates against Core. The policy endpoint requires both the dedicated service secret and the org token, checks the authoritative file bindings, and returns only the approved file keys/revision.
-- The proxy validates every file key, exposes only explicitly reviewed tools and arguments, and keeps sessions scoped to the org/file. Policy changes invalidate existing client sessions. Missing policies and Core failures block access.
-- The shared Figma OAuth credentials and raw upstream relay token never reach a tenant or its agent. The existing upstream relay is the only process refreshing that account's authorization.
-- Shared-mode Core credential responses omit old console/file-opener/library/project credentials; changing an org to shared mode removes those legacy configuration paths and its per-org OAuth fields.
-- The existing gateway/orchestrator Figma broker still authenticates the human, applies EAP tool permissions and audits calls. File restrictions remain enforced by this proxy even if tool-policy enforcement is in shadow mode.
+## Creating files
 
-A shared identity has a larger blast radius than separate Figma accounts: compromising that identity or the server holding its credentials can reach all files shared with it. This proxy isolates tenants' normal Zivon access; it does not change the account's permissions inside Figma.
+`create_new_file` is Figma's own tool, passed through unchanged: the caller gives `fileName`, `planKey` and `editorType`. Envoy's `create_figma_file` uses the org's `FIGMA_PLAN_KEY`, otherwise the team where the shared account has a Full seat (from `whoami`).
 
-## Available tools
+## edit_canvas
 
-Read tools: `get_metadata`, `get_screenshot`, `get_design_context` (Code Connect forcibly disabled), `get_variable_defs`, `get_motion_context`, `get_figjam`, `download_assets`. `upload_assets` targets approved files only, with batch commit disabled.
-
-`edit_canvas` creates/edits frames, rectangles, ellipses, text and auto layout, reparents nodes and removes nodes inside an approved file. Its input is a bounded array of typed operations; the proxy generates the only JavaScript sent upstream. Arbitrary JavaScript, dynamic property names, image hashes, component imports and network/account APIs are not accepted. Operations can partially apply before a later Figma failure; inspect the file before retrying a write.
+`edit_canvas` creates and edits frames, rectangles, ellipses, text and auto layout, reparents nodes and removes nodes. Its input is a bounded array of typed operations; the proxy generates the only JavaScript sent upstream (`use_figma`). Arbitrary JavaScript, dynamic property names, image hashes, component imports and network/account APIs are not accepted. Operations can partially apply before a later Figma failure; inspect the file before retrying a write.
 
 - Create actions require a unique `ref`; later operations in the same call use it as `parent`/`target`. Later calls use the node IDs returned.
-- `properties` is fully typed in the tool schema. `fills`/`strokes` are arrays of SOLID paints whose `color` is `"#RRGGBB"`, `"#RGB"` or `{r,g,b}` with 0–1 channels; hex is normalised to `{r,g,b}` during validation, so the interpreter only sees the normalised form.
-- Text nodes take `fontName: {"family":"Inter","style":"Bold"}` (default Inter Regular). The interpreter loads the final font before setting `characters` or `fontSize`; a font Figma cannot load fails naming the family and style.
-- Validation errors name the failing path, what is accepted, and the supported key for common guesses (`fill`/`backgroundColor` → `fills`, `fontFamily`/`fontWeight` → `fontName`). Interpreter failures (`[[canvas-error: …]]`, fixed vocabulary) are passed back to the caller with the operation index; other upstream error text stays hidden.
+- `properties` is fully typed in the tool schema. `fills`/`strokes` are arrays of SOLID paints whose `color` is `"#RRGGBB"`, `"#RGB"` or `{r,g,b}` with 0–1 channels.
+- Text nodes take `fontName: {"family":"Inter","style":"Bold"}` (default Inter Regular).
+- Validation errors name the failing path and what is accepted. Interpreter failures (`[[canvas-error: …]]`) are passed back with the operation index.
 
-Account-wide identity/library/Weave/shader/plugin tools, raw `use_figma`, direct session handles, generic resource reads, capture/video job tools, HTML capture and unscoped file creation are unavailable. Unknown upstream tools and arguments are blocked. Tools requiring new, unreviewed arguments are hidden until reviewed. These restrictions are intentional: forwarding the original full tool inventory with a shared identity would not provide org isolation.
-
-## Operations UI
-
-In the org's Figma settings, a platform SUPER_ADMIN sees **Operations: approved Figma files**. Paste verified file URLs/keys (one per line) and save. Saving an empty list disconnects the org and releases its file assignments. Customers see the shared invite address, connection status and their approved file links; they cannot edit the registry.
-
-Core routes:
-
-- `GET /api/orgs/{slug}/figma/shared-policy`: non-secret status for org managers/platform operations.
-- `GET/PUT /api/SUPER_ADMIN/orgs/{slug}/figma-policy`: operations configuration; exact SUPER_ADMIN required by the handlers.
-- `PUT /internal/orgs/{slug}/figma-policy`: operations service configuration `{ "files": ["https://www.figma.com/design/<key>/..."] }`, guarded by `FIGMA_RELAY_SERVICE_SECRET`.
-- `GET /internal/orgs/{slug}/figma-policy`: proxy lookup, additionally requiring `X-Figma-Relay-Token`; returns `{mode:"shared",fileKeys:[...],revision:"..."}` without account credentials.
-
-`FIGMA_SHARED_ACCOUNT_EMAIL` defaults to `harshita@ivypods.com`. Core's `FIGMA_SHARED_RELAY_BASE_URL` defaults to `https://figma-mcp.zivon.ai`. `TOKEN_ENCRYPTION_KEY` must be configured. Core exposes the usual org-scoped Figma catalogue entry and `FIGMA_MCP_URL`/`FIGMA_MCP_AUTH_TOKEN` to the existing orchestrator flow.
+Core's `FIGMA_SHARED_RELAY_BASE_URL` defaults to `https://figma-mcp.zivon.ai`. Core connects every org without a Figma connection of its own to this proxy and exposes the org's Figma catalogue entry and `FIGMA_MCP_URL`/`FIGMA_MCP_AUTH_TOKEN` to Envoy.
 
 ## Runtime configuration
 

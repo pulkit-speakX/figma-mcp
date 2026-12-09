@@ -126,7 +126,7 @@ test("unknown arguments reach Figma unchanged, and Figma's own errors come back 
 test("an org can open a designer-made file that Zivon never created or listed (Jaya, 2026-12-01)", async () => {
   const provider = upstream(),
     bridge = createSharedBridge({
-      policy: { fileKeys: [], destination: undefined },
+      policy: { fileKeys: [] },
       connect: async () => provider,
     });
   const designerFile = "DesignerMadeFile0123456789";
@@ -262,7 +262,6 @@ test("policy client needs only a shared connection; file lists are optional", as
   for (const data of [
     { mode: "dedicated", fileKeys: [A], revision: "1" },
     { mode: "shared", fileKeys: [] },
-    { mode: "shared", revision: "1", destination: { planKey: "nope" } },
     {},
   ]) {
     const core = new CorePolicies({
@@ -282,10 +281,10 @@ test("policy client needs only a shared connection; file lists are optional", as
     },
   });
   assert.deepEqual((await core.get("acme", "org-token")).fileKeys, [A]);
-  for (const data of [{ mode: "shared", fileKeys: [], revision: "1" }, { mode: "shared", revision: "1" }, { mode: "shared", fileKeys: ["../foreign", A], revision: "1" }]) {
+  for (const data of [{ mode: "shared", fileKeys: [], revision: "1" }, { mode: "shared", revision: "1" }, { mode: "shared", fileKeys: ["../foreign", A], revision: "1" }, { mode: "shared", fileKeys: [], revision: "1", destination: { planKey: "nope" } }]) {
     const open = new CorePolicies({ baseUrl: "http://core", serviceSecret: "service", fetchImpl: async () => Response.json(data) });
     const policy = await open.get("acme", "org-token");
-    assert.deepEqual(policy.fileKeys, data.fileKeys?.includes(A) ? [A] : []);
+    assert.deepEqual(policy, { fileKeys: data.fileKeys?.includes(A) ? [A] : [], revision: "1" });
   }
   assert.equal(request.url, "http://core/internal/orgs/acme/figma-policy");
   assert.equal(request.init.headers["X-Figma-Relay-Token"], "org-token");
@@ -400,26 +399,59 @@ test("real MCP clients open any shared-account file and every Figma tool, while 
   assert.equal((await post()).status, 403);
 });
 
-test("create_new_file: planKey goes to Figma verbatim; requestId creates in the org's Figma folder", async () => {
+test("create_new_file goes to Figma verbatim; there is no org-folder path", async () => {
   const provider = upstream();
-  const created = [];
-  const bridge = createSharedBridge({
-    policy: { fileKeys: [], destination: { planKey: "team::1", projectId: "2" } },
-    connect: async () => provider,
-    createFile: async (args) => {
-      created.push(args);
-      return { structuredContent: { fileKey: A }, content: [] };
-    },
-  });
+  const bridge = createSharedBridge({ policy: { fileKeys: [] }, connect: async () => provider });
   await bridge.ready();
   const listed = bridge.listing().find((t) => t.name === "create_new_file");
-  assert.ok(listed.inputSchema.properties.requestId, "Zivon folder path is advertised");
-  const direct = { fileName: "Mine", planKey: "team::99", editorType: "design" };
-  await bridge.call("create_new_file", direct);
-  assert.deepEqual(provider.calls.at(-1), { name: "create_new_file", arguments: direct });
-  await bridge.call("create_new_file", { fileName: "Org", requestId: "request_123" });
-  assert.deepEqual(created, [{ fileName: "Org", requestId: "request_123" }]);
+  assert.deepEqual(listed, provider.tools.find((t) => t.name === "create_new_file"));
+  for (const args of [
+    { fileName: "Mine", planKey: "team::99", editorType: "design" },
+    { fileName: "Old client", requestId: "request_123" },
+  ]) {
+    await bridge.call("create_new_file", args);
+    assert.deepEqual(provider.calls.at(-1), { name: "create_new_file", arguments: args });
+  }
   await bridge.close();
+});
+
+test("any org edits files it created and files it did not, with stable tool definitions", async () => {
+  const provider = upstream();
+  const bridge = createSharedBridge({ policy: { fileKeys: [] }, connect: async () => provider });
+  await bridge.ready();
+  const before = JSON.stringify(bridge.listing());
+  await bridge.call("create_new_file", { fileName: "New", planKey: "team::1" });
+  assert.equal(JSON.stringify(bridge.listing()), before);
+  for (const key of [A, B]) {
+    await bridge.call("edit_canvas", { fileKey: key, operations: [{ action: "createFrame", ref: "f", properties: { width: 100, height: 100 } }] });
+    assert.equal(provider.calls.at(-1).name, "use_figma");
+    assert.equal(provider.calls.at(-1).arguments.fileKey, key);
+  }
+  await bridge.close();
+});
+
+test("file additions preserve the session, while removal and credential rotation replace it", async () => {
+  let policy = { fileKeys: [], revision: "1" };
+  let made = 0,
+    closed = 0;
+  const registry = new SharedRegistry({
+    core: { async get() { return policy; } },
+    createBridge() {
+      made++;
+      return { updatePolicy() {}, async close() { closed++; } };
+    },
+  });
+  const first = await registry.resolve("acme", "token");
+  policy = { fileKeys: [A], revision: "2" };
+  assert.equal(await registry.resolve("acme", "token"), first);
+  assert.equal(made, 1);
+  const rotated = await registry.resolve("acme", "new-token");
+  assert.notEqual(rotated, first);
+  assert.equal(closed, 1);
+  policy = { fileKeys: [], revision: "3" };
+  assert.notEqual(await registry.resolve("acme", "new-token"), rotated);
+  assert.equal(closed, 2);
+  await registry.close();
 });
 
 test("every page of Figma's tool list is read, and calls have no time limit", async () => {

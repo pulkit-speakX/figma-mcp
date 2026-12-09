@@ -8,16 +8,14 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CoreCredentials, HttpError, validSlug } from "./tenants.mjs";
 import { canvasCode, canvasFailure, canvasTool } from "./canvas.mjs";
-import { validDestination, creationTool, CreationError } from "./creation.mjs";
 
 // Pass-through (decision 2026-12-02): this proxy's only job is to put the
 // shared Figma login in front of Figma's own MCP server. Every upstream tool,
 // argument, result and error goes through unchanged, exactly as Claude Code
-// sees Figma when it connects directly. The proxy adds two Zivon extras:
-// edit_canvas (typed canvas edits compiled to use_figma) and, on
-// create_new_file, an optional requestId that creates the file in the
-// organisation's approved Figma folder. The org token and Core policy check
-// (who may use this connection) stay.
+// sees Figma when it connects directly. The proxy adds one Zivon extra:
+// edit_canvas (typed canvas edits compiled to use_figma). Every organisation
+// shares the account with no folder, file or creation partitions (2026-12-09);
+// the org token and Core policy check (who may use this connection) stay.
 const fileKeyPattern = /^[A-Za-z0-9]{22,128}$/;
 // The SDK default is 60 s; Claude Code connected directly has no such limit.
 // The longest timer Node supports (24.8 days) stands in for "none": a call ends
@@ -72,61 +70,23 @@ export class CorePolicies extends CoreCredentials {
     } catch {
       throw new HttpError(503, "Invalid Figma policy");
     }
-    // File keys no longer gate access; a destination is needed only for
-    // Zivon's org-folder creation. Only the connection itself must be valid.
+    // File keys and destinations no longer gate anything: only the connection
+    // itself must be valid.
     const fileKeys = Array.isArray(data.fileKeys)
       ? data.fileKeys.filter(
           (key) => typeof key === "string" && fileKeyPattern.test(key),
         )
       : [];
-    if (
-      data.mode !== "shared" ||
-      (data.destination != null && !validDestination(data.destination)) ||
-      typeof data.revision !== "string" ||
-      !data.revision
-    )
+    if (data.mode !== "shared" || typeof data.revision !== "string" || !data.revision)
       throw new HttpError(503, "Invalid Figma policy");
-    return {
-      fileKeys: [...new Set(fileKeys)].sort(),
-      revision: data.revision,
-      ...(data.destination ? { destination: data.destination } : {}),
-    };
-  }
-  async creation(slug, token, body) {
-    if (!validSlug(slug)) throw new HttpError(400, "Invalid org slug");
-    let r;
-    try {
-      r = await this.fetch(
-        `${this.baseUrl}/internal/orgs/${slug}/figma-creation`,
-        {
-          method: "POST",
-          redirect: "error",
-          signal: AbortSignal.timeout(15000),
-          headers: {
-            "Content-Type": "application/json",
-            "X-Internal-Secret": this.serviceSecret,
-            "X-Figma-Relay-Token": token,
-          },
-          body: JSON.stringify(body),
-        },
-      );
-    } catch {
-      throw new CreationError(
-        "Creation service unavailable; preserve the request ID and inspect the destination before retrying",
-      );
-    }
-    if (!r.ok)
-      throw new CreationError(
-        `Creation registration HTTP ${r.status}; preserve the request ID and inspect the destination before retrying`,
-      );
-    return r.json();
+    return { fileKeys: [...new Set(fileKeys)].sort(), revision: data.revision };
   }
 }
 
 function policyHash(policy) {
   return createHash("sha256")
     .update(
-      JSON.stringify([policy.revision, policy.fileKeys, policy.destination]),
+      JSON.stringify([policy.revision, policy.fileKeys]),
     )
     .digest("hex");
 }
@@ -151,8 +111,6 @@ export class SharedRegistry {
     }
     if (entry && policyHash(entry.policy) !== policyHash(policy)) {
       if (
-        JSON.stringify(entry.policy.destination) ===
-          JSON.stringify(policy.destination) &&
         policy.fileKeys.length > entry.policy.fileKeys.length &&
         entry.policy.fileKeys.every((k) => policy.fileKeys.includes(k)) &&
         entry.bridge.updatePolicy
@@ -210,7 +168,6 @@ export function createSharedBridge({
   upstreamUrl,
   upstreamToken,
   connect,
-  createFile,
 }) {
   // One bridge per org; it adds only the shared Figma login (see top of file).
   let client,
@@ -256,35 +213,9 @@ export function createSharedBridge({
       });
     await connecting;
   }
-  // Figma's own tools, verbatim, plus the two Zivon extras.
+  // Figma's own tools, verbatim, plus edit_canvas.
   function listing() {
-    const listed = tools.map((tool) => {
-      if (
-        tool.name !== "create_new_file" ||
-        !createFile ||
-        !validDestination(policy.destination)
-      )
-        return tool;
-      const schema = tool.inputSchema || { type: "object", properties: {} };
-      return {
-        ...tool,
-        description:
-          (tool.description || "") +
-          "\n\nZivon: to create the file in this organisation's shared Figma folder, pass fileName and a stable requestId instead of planKey; the server chooses the team and folder.",
-        inputSchema: {
-          ...schema,
-          properties: {
-            ...(schema.properties || {}),
-            requestId: {
-              type: "string",
-              pattern: "^[A-Za-z0-9_-]{8,128}$",
-              description:
-                "Zivon only: stable ID for creating the file in the organisation's Figma folder. Reuse it when retrying the same file.",
-            },
-          },
-        },
-      };
-    });
+    const listed = [...tools];
     if (
       tools.some((tool) => tool.name === "use_figma") &&
       !tools.some((tool) => tool.name === canvasTool.name)
@@ -306,20 +237,6 @@ export function createSharedBridge({
   async function call(name, args, signal) {
     await ready();
     args = args || {};
-    if (
-      name === "create_new_file" &&
-      args.requestId !== undefined &&
-      args.planKey === undefined
-    ) {
-      if (!createFile || !validDestination(policy.destination))
-        throw new SharedPolicyError(
-          "File creation in the organisation folder is unavailable: no Figma destination is set for this organisation. Pass planKey to create the file in that Figma team instead.",
-        );
-      return createFile(
-        { fileName: args.fileName, requestId: args.requestId },
-        (request) => client.callTool(request, undefined, callOptions(signal)),
-      );
-    }
     if (name === canvasTool.name && !tools.some((t) => t.name === name)) {
       if (
         typeof args.fileKey !== "string" ||
@@ -403,8 +320,7 @@ export function createSharedBridge({
             {
               type: "text",
               text:
-                error instanceof SharedPolicyError ||
-                error instanceof CreationError
+                error instanceof SharedPolicyError
                   ? error.message
                   : `Figma connection error: ${error?.message || String(error)}`,
             },

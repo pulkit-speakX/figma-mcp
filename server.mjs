@@ -9,7 +9,6 @@ import { timingSafeEqual, createHash } from "node:crypto";
 import { createBridge } from "./upstream.mjs";
 import { CoreCredentials, HttpError, TenantRegistry } from "./tenants.mjs";
 import { CorePolicies, SharedRegistry, createSharedBridge } from "./shared.mjs";
-import { fileCreator } from "./creation.mjs";
 
 // Node's fetch gives up after 5 minutes without response headers or body data.
 // Claude Code connected to Figma directly has no such limit, so neither do we;
@@ -159,10 +158,9 @@ async function main() {
     });
     registry = new SharedRegistry({
       core,
-      createBridge: (policy, { slug, token }) =>
+      createBridge: (policy) =>
         createSharedBridge({
           policy,
-          createFile: fileCreator(core, slug, token),
           upstreamUrl: sharedUrl,
           upstreamToken: process.env.FIGMA_SHARED_RELAY_TOKEN,
         }),
