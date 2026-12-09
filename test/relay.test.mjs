@@ -256,3 +256,46 @@ test("other HTTP errors are not retried and keep Figma's own text", async (t) =>
   assert.deepEqual(figma.sent, ["get_metadata"]);
   assert.match(result.content[0].text, /Figma MCP HTTP 500: <html>/);
 });
+
+function captureLog(t) {
+  const lines = [], write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => { lines.push(String(chunk)); return write(chunk, ...rest); };
+  t.after(() => { process.stderr.write = write; });
+  return lines;
+}
+
+test("an error with no message keeps its text instead of 'undefined'", async (t) => {
+  const figma = mockFigma(), lines = captureLog(t);
+  const fetchImpl = async (url, init) => {
+    if (!url.includes("oauth/token") && JSON.parse(init.body).method === "tools/call") throw "socket hang up";
+    return figma.fetchImpl(url, init);
+  };
+  const client = await relayClient(t, { fetchImpl });
+  const result = await client.callTool({ name: "whoami" });
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, "Error: socket hang up");
+  assert.ok(lines.some((l) => l.includes("Tool error (whoami, string): socket hang up")));
+  assert.ok(!lines.some((l) => l.includes("undefined")));
+});
+
+test("a call the client cancels is logged as cancelled, not as a tool error", async (t) => {
+  const figma = mockFigma(), lines = captureLog(t);
+  let started;
+  const reached = new Promise((resolve) => { started = resolve; });
+  const fetchImpl = async (url, init) => {
+    if (!url.includes("oauth/token") && JSON.parse(init.body).method === "tools/call") {
+      started();
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+    }
+    return figma.fetchImpl(url, init);
+  };
+  const client = await relayClient(t, { fetchImpl });
+  const controller = new AbortController();
+  const call = client.callTool({ name: "whoami" }, undefined, { signal: controller.signal });
+  await reached;
+  controller.abort("user stopped");
+  await assert.rejects(call);
+  for (let i = 0; i < 50 && !lines.some((l) => l.includes("Client cancelled whoami")); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(lines.some((l) => l.includes("Client cancelled whoami")));
+  assert.ok(!lines.some((l) => l.includes("Tool error (whoami")));
+});
