@@ -180,3 +180,79 @@ test("account relay lists every page and returns Figma's own HTTP error text", a
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /429: Rate limit: try later/);
 });
+
+function flakyFigma({ failures, status = 502, tools }) {
+  const figma = mockFigma(), sent = [];
+  let left = failures;
+  const fetchImpl = async (url, init) => {
+    const message = url.includes("oauth/token") ? {} : JSON.parse(init.body);
+    if (message.method === "tools/list")
+      return Response.json({ jsonrpc: "2.0", id: message.id, result: { tools } });
+    if (message.method === "tools/call") {
+      sent.push(message.params.name);
+      if (left > 0) {
+        left--;
+        return new Response("<html><head><title>502 Bad Gateway</title></head></html>", { status });
+      }
+      return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "ok" }] } });
+    }
+    return figma.fetchImpl(url, init);
+  };
+  return { fetchImpl, sent };
+}
+const tool = (name, annotations) => ({ name, inputSchema: { type: "object" }, ...(annotations ? { annotations } : {}) });
+async function relayClient(t, figma) {
+  const bridge = createBridge({ credentials: creds("acme"), fetchImpl: figma.fetchImpl, retryDelayMs: 1 });
+  const base = await serve(t, { legacyBridge: bridge, legacyToken: "legacy" });
+  return (await connect(t, base, "/sse", "legacy")).client;
+}
+
+test("a read-only tool is retried once after Figma's 502/503/504", async (t) => {
+  for (const status of [502, 503, 504]) {
+    const figma = flakyFigma({ failures: 1, status, tools: [tool("get_metadata")] });
+    const client = await relayClient(t, figma);
+    const result = await client.callTool({ name: "get_metadata", arguments: { fileKey: "abc" } });
+    assert.equal(result.isError, undefined);
+    assert.equal(result.content[0].text, "ok");
+    assert.deepEqual(figma.sent, ["get_metadata", "get_metadata"]);
+  }
+});
+
+test("a read that fails twice says Figma is having trouble, without the HTML page", async (t) => {
+  const figma = flakyFigma({ failures: 2, tools: [tool("get_screenshot", { readOnlyHint: true })] });
+  const client = await relayClient(t, figma);
+  const result = await client.callTool({ name: "get_screenshot", arguments: {} });
+  assert.equal(result.isError, true);
+  assert.deepEqual(figma.sent, ["get_screenshot", "get_screenshot"]);
+  assert.match(result.content[0].text, /HTTP 502 \(Bad Gateway\) for get_screenshot twice in a row/);
+  assert.doesNotMatch(result.content[0].text, /<html>/);
+});
+
+test("a write is never resent; the error tells the model to check whether it landed", async (t) => {
+  const figma = flakyFigma({ failures: 1, tools: [tool("use_figma"), tool("get_metadata")] });
+  const client = await relayClient(t, figma);
+  const result = await client.callTool({ name: "use_figma", arguments: { fileKey: "abc", code: "1" } });
+  assert.equal(result.isError, true);
+  assert.deepEqual(figma.sent, ["use_figma"]);
+  assert.match(result.content[0].text, /HTTP 502 \(Bad Gateway\) for use_figma/);
+  assert.match(result.content[0].text, /not known whether the change was applied/);
+  assert.match(result.content[0].text, /check the file \(get_metadata or get_screenshot/);
+  assert.doesNotMatch(result.content[0].text, /<html>/);
+});
+
+test("Figma's readOnlyHint decides over the tool name", async (t) => {
+  const figma = flakyFigma({ failures: 1, tools: [tool("get_or_create", { readOnlyHint: false })] });
+  const client = await relayClient(t, figma);
+  const result = await client.callTool({ name: "get_or_create", arguments: {} });
+  assert.equal(result.isError, true);
+  assert.deepEqual(figma.sent, ["get_or_create"]);
+});
+
+test("other HTTP errors are not retried and keep Figma's own text", async (t) => {
+  const figma = flakyFigma({ failures: 1, status: 500, tools: [tool("get_metadata")] });
+  const client = await relayClient(t, figma);
+  const result = await client.callTool({ name: "get_metadata", arguments: {} });
+  assert.equal(result.isError, true);
+  assert.deepEqual(figma.sent, ["get_metadata"]);
+  assert.match(result.content[0].text, /Figma MCP HTTP 500: <html>/);
+});
