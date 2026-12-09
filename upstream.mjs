@@ -449,13 +449,19 @@ export function createBridge({ credentials, accessToken, persistRefresh = async 
         const result = await callUpstreamTool(name, args || {}, extra?.signal);
         return result;
       } catch (err) {
-        let message = err?.message;
+        // The caller went away (cancel, dropped stream): nobody reads this
+        // result, and it is not a Figma failure.
+        if (extra?.signal?.aborted || err?.name === "AbortError") {
+          log(`Client cancelled ${name} (${err?.name || "no error name"})`);
+          return { content: [{ type: "text", text: `Error: the call to ${name} was cancelled` }], isError: true };
+        }
+        let message = err instanceof Error ? err.message : undefined;
         if (!message) {
           try { message = err && typeof err === "object" ? JSON.stringify(err) : String(err); }
           catch { message = String(err); }
         }
         if (!message || message === "{}") message = `${err?.name || "unknown"} error with no message`;
-        log(`Tool error (${name}): ${message}`);
+        log(`Tool error (${name}, ${err?.name || typeof err}): ${message}`);
         return {
           content: [{ type: "text", text: `Error: ${message}` }],
           isError: true,
