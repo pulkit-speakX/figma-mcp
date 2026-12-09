@@ -53,7 +53,7 @@ Deployed by the shared Zivon pipeline (`.github/workflows/deploy.yaml` → zivon
 Values live in zivon-gitops `zivon/{dev,prod-aws}/zivon-helm-chart/services/<service>/values.yaml`; the public route uses `timeout: 0s` because SSE sessions are long-lived. Env changes reach the pods on the next deploy (the ExternalSecret is re-read per `deploymentHash`).
 
 - The relay holds the shared Figma account's OAuth refresh token, which Figma can rotate and the relay keeps only in memory. **Never run two relays at once**: scale one to 0 before another starts.
-- The relay's `MCP_AUTH_TOKEN` is server-only: never give it to a client or publish a route to the relay. Orgs reach Figma only through the proxy at `/orgs/<slug>/sse` with their own token, which Core generates when operations approve the org's Figma destination.
+- The relay's `MCP_AUTH_TOKEN` is server-only: never give it to a client or publish a route to the relay. Orgs reach Figma only through the proxy at `/orgs/<slug>/sse` with their own token, which Core generates when it connects the org to the shared account.
 - If the relay logs `Token refresh failed`, re-authorise the shared account with `scripts/setup-figma-oauth.sh`, update `FIGMA_OAUTH_REFRESH_TOKEN` in `zivon/<env>/v2-zivon-figma-relay` and redeploy.
 
 The raw `k8s/` manifests and the `figma-mcp` namespace they deployed to were retired on 2026-12-03.
